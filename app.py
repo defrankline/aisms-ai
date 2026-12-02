@@ -258,6 +258,8 @@ def detect_anomaly_sales():
             set_={
                 "score": stmt.excluded.score,
                 "level": stmt.excluded.level,
+                "reason": stmt.excluded.reason,
+                "total_amount": stmt.excluded.total_amount,
                 "created_at": datetime.utcnow(),
             }
         )
@@ -347,6 +349,8 @@ def compute_reorders():
                 "safety_stock": stmt.excluded.safety_stock,
                 "suggested_qty": stmt.excluded.suggested_qty,
                 "avg_daily_demand": stmt.excluded.avg_daily_demand,
+                "std_daily_demand": stmt.excluded.std_daily_demand,
+                "stock_in_hand": stmt.excluded.stock_in_hand,
                 "generated_at": datetime.utcnow()
             }
         )

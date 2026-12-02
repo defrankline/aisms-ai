@@ -11,9 +11,10 @@ from utils.ai_config import MODEL_VERSION
 
 
 def _calc_growth(cur: float, prev: float) -> float:
+    # Kept within +/-999% so a tiny previous period cannot overflow the NUMERIC(6,2) column.
     if prev == 0:
         return 100.0 if cur > 0 else 0.0
-    return ((cur - prev) / prev) * 100.0
+    return max(-999.0, min(999.0, ((cur - prev) / prev) * 100.0))
 
 
 def _trend_from_growth(g: float) -> str:
@@ -31,18 +32,18 @@ def score_salespersons(company_id: int, warehouse_id: int | None, start_date: st
     wh_filter = "AND s.warehouse_id = :warehouse_id" if warehouse_id is not None else ""
 
     q = text(f"""
-        SELECT s.sales_person_id,
+        SELECT COALESCE(s.sales_person_id, s.cashier_id) AS sales_person_id,
                s.id AS sale_id,
                DATE(s.date) AS day,
-               SUM(sl.quantity * sl.unit_price) AS amount
+               SUM(sl.quantity * sl.unit_price) - COALESCE(MAX(s.discount), 0) AS amount
         FROM sales s
         JOIN sale_lines sl ON sl.sale_id = s.id
         WHERE s.company_id = :company_id
-          AND s.status IN ('PAID','DELIVERED')
-          AND s.date BETWEEN :start_date AND :end_date
+          AND s.status IN ('PAID', 'DELIVERED', 'CONFIRMED', 'CLOSED')
+          AND s.date >= CAST(:start_date AS date) AND s.date < CAST(:end_date AS date) + 1
           {wh_filter}
-          AND s.sales_person_id IS NOT NULL
-        GROUP BY s.sales_person_id, s.id, DATE(s.date)
+          AND COALESCE(s.sales_person_id, s.cashier_id) IS NOT NULL
+        GROUP BY COALESCE(s.sales_person_id, s.cashier_id), s.id, DATE(s.date)
     """)
     params = {"company_id": company_id, "start_date": start_date, "end_date": end_date}
     if warehouse_id is not None:

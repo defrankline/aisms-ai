@@ -1,4 +1,6 @@
 import os
+import time
+from datetime import date, timedelta
 
 import joblib
 import pandas as pd
@@ -19,9 +21,14 @@ def _model_path(company_id: int, warehouse_id: int, product_id: int) -> str:
     )
 
 
+# A saved model is refitted once it is this old, so new sales reach the forecast.
+RETRAIN_AFTER_DAYS = 7
+
+
 def _load_or_train(df: pd.DataFrame, model_path: str) -> Prophet:
     model = None
-    if os.path.exists(model_path):
+    fresh = os.path.exists(model_path) and (time.time() - os.path.getmtime(model_path)) < RETRAIN_AFTER_DAYS * 86400
+    if fresh:
         try:
             model = joblib.load(model_path)
         except Exception:
@@ -50,7 +57,7 @@ def train_and_predict(company_id: int, warehouse_id: int, days_ahead: int = DEFA
                           JOIN sale_lines sl ON s.id = sl.sale_id
                  WHERE s.company_id = :company_id
                    AND s.warehouse_id = :warehouse_id
-                   AND s.status IN ('PAID', 'DELIVERED', 'CONFIRMED') {product_filter}
+                   AND s.status IN ('PAID', 'DELIVERED', 'CONFIRMED', 'CLOSED') {product_filter}
                  GROUP BY sl.product_id, DATE (s.date)
                  ORDER BY sl.product_id, ds \
                  """
@@ -68,21 +75,29 @@ def train_and_predict(company_id: int, warehouse_id: int, days_ahead: int = DEFA
         return []
 
     results = []
+    today = date.today()
+    yesterday = pd.Timestamp(today - timedelta(days=1))
+    # Always forecast from today, whenever the saved model was trained.
+    future = pd.DataFrame({"ds": pd.date_range(pd.Timestamp(today), periods=days_ahead, freq="D")})
     for pid, grp in df.groupby("product_id"):
         # Prophet needs columns ds (date) and y (value)
-        grp = grp[["ds", "y"]].sort_values("ds")
+        grp = grp[["ds", "y"]].copy()
+        grp["ds"] = pd.to_datetime(grp["ds"])
+        grp = grp.groupby("ds", as_index=False)["y"].sum().sort_values("ds")
 
-        # Require enough points
+        # Require enough selling days
         if len(grp) < MIN_TS_POINTS:
             continue
+
+        # Days without a sale are zero, not missing; otherwise slow sellers look like fast ones.
+        days = pd.date_range(grp["ds"].min(), max(grp["ds"].max(), yesterday), freq="D")
+        grp = grp.set_index("ds").reindex(days, fill_value=0).rename_axis("ds").reset_index()
 
         path = _model_path(company_id, warehouse_id, int(pid))
         model = _load_or_train(grp, path)
 
-        future = model.make_future_dataframe(periods=days_ahead)
         forecast = model.predict(future)
-        # take only the future horizon (last N)
-        tail = forecast.tail(days_ahead)[["ds", "yhat"]]
+        tail = forecast[["ds", "yhat"]]
 
         for _, row in tail.iterrows():
             yhat = max(0.0, float(row["yhat"]))  # clamp negative forecasts

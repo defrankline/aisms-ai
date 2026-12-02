@@ -22,41 +22,49 @@ def compute_monthly_profitability(company_id: int, warehouse_id: int):
     Returns rows ready for insertion into profitability_forecast table.
     """
 
-    # Revenue per month
+    # Revenue per month: completed sales, after discount.
     q_rev = text("""
                  SELECT DATE_TRUNC('month', s.date)::date AS month,
-                        SUM(sl.quantity * sl.unit_price)  AS revenue
+                        SUM(COALESCE((SELECT SUM(sl.quantity * sl.unit_price) FROM sale_lines sl WHERE sl.sale_id = s.id), 0)
+                            - COALESCE(s.discount, 0)) AS revenue
                  FROM sales s
-                          JOIN sale_lines sl ON sl.sale_id = s.id
                  WHERE s.company_id = :company_id
                    AND s.warehouse_id = :warehouse_id
-                   AND s.status IN ('PAID', 'DELIVERED', 'CONFIRMED')
+                   AND s.status IN ('PAID', 'DELIVERED', 'CONFIRMED', 'CLOSED')
+                   AND s.date >= DATE '2000-01-01' AND s.date < CURRENT_DATE + 1
                  GROUP BY DATE_TRUNC('month', s.date)
                  ORDER BY month
                  """)
 
-    # COGS per month
+    # Cost of the goods actually sold that month: stock leaving on sales at its moving-average cost.
+    # (Purchases are not costs of the month they are bought in; that made restocking months look like losses.)
     q_cogs = text("""
-                  SELECT DATE_TRUNC('month', p.date)::date        AS month,
-                         SUM(pl.quantity_received * pl.unit_cost) AS cogs
-                  FROM purchases p
-                           JOIN purchase_lines pl ON pl.purchase_id = p.id
-                  WHERE p.company_id = :company_id
-                    AND p.warehouse_id = :warehouse_id
-                    AND p.approved = true
-                  GROUP BY DATE_TRUNC('month', p.date)
+                  SELECT DATE_TRUNC('month', sm.date)::date      AS month,
+                         SUM(-sm.quantity * COALESCE(sm.unit_cost, 0)) AS cogs
+                  FROM stock_movements sm
+                           JOIN stock_movement_types t ON t.id = sm.movement_type_id
+                  WHERE sm.company_id = :company_id
+                    AND sm.warehouse_id = :warehouse_id
+                    AND t.code = 'SALE_OUT'
+                    AND sm.approved = true
+                    AND COALESCE(sm.rejected, false) = false
+                    AND sm.date >= DATE '2000-01-01' AND sm.date < CURRENT_DATE + 1
+                  GROUP BY DATE_TRUNC('month', sm.date)
                   ORDER BY month
                   """)
 
-    # Expenses per month
+    # Expenses per month. DISCOUNT lines are discounts given on sales, already taken off revenue.
     q_exp = text("""
                  SELECT DATE_TRUNC('month', e.date)::date AS month,
                         SUM(el.amount)                    AS expenses
                  FROM expenses e
                           JOIN expense_lines el ON el.expense_id = e.id
+                          LEFT JOIN expense_items ei ON ei.id = el.item_id
                  WHERE e.company_id = :company_id
                    AND e.store_id = :warehouse_id
                    AND e.approved = true
+                   AND COALESCE(UPPER(ei.code), '') <> 'DISCOUNT'
+                   AND e.date >= DATE '2000-01-01' AND e.date < CURRENT_DATE + 1
                  GROUP BY DATE_TRUNC('month', e.date)
                  ORDER BY month
                  """)
@@ -99,12 +107,14 @@ def compute_monthly_profitability(company_id: int, warehouse_id: int):
     ).fillna(0).clip(-10, 10)
 
     # Trend analysis
-    last_n = df.tail(6)
+    last_n = df[pd.to_datetime(df["month"]) < pd.Timestamp.today().normalize().replace(day=1)].tail(6)
     slope = _slope(last_n["net_profit"].tolist())
     trend = "UP" if slope > 0 else ("DOWN" if slope < 0 else "FLAT")
 
-    # Prophet forecast (1 month ahead)
-    prophet_df = df[["month", "net_profit"]].rename(columns={"month": "ds", "net_profit": "y"})
+    # Prophet forecast for the current month, trained on complete months only (a part month would drag it down).
+    this_month = pd.Timestamp.today().normalize().replace(day=1)
+    complete = df[pd.to_datetime(df["month"]) < this_month]
+    prophet_df = complete[["month", "net_profit"]].rename(columns={"month": "ds", "net_profit": "y"})
 
     if len(prophet_df) >= 3:
         model = Prophet(
@@ -113,13 +123,12 @@ def compute_monthly_profitability(company_id: int, warehouse_id: int):
             daily_seasonality=False
         )
         model.fit(prophet_df)
-        future = model.make_future_dataframe(periods=1, freq="MS")
-        yhat = float(model.predict(future).tail(1)["yhat"].iloc[0])
+        yhat = float(model.predict(pd.DataFrame({"ds": [this_month]}))["yhat"].iloc[0])
+    elif not complete.empty:
+        yhat = float(complete["net_profit"].iloc[-1])
     else:
         yhat = float(df["net_profit"].iloc[-1])
-
-    # Never return negative forecast
-    yhat = max(0, yhat)
+    # A forecast loss is shown as a loss, not hidden as zero.
 
     # Build response rows
     rows = []

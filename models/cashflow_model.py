@@ -13,16 +13,19 @@ def compute_cashflow(company_id, warehouse_id):
     """
 
     # --------------------------------------------------------------------
-    # INFLOWS — sales payments
+    # INFLOWS — money actually taken on sales (sales on credit are not cash yet)
     # --------------------------------------------------------------------
     inflow_query = text("""
                         SELECT DATE_TRUNC('month', s.date)::date AS month,
                                SUM(spm.amount)                   AS inflows
                         FROM sales s
                                  JOIN sale_payment_methods spm ON s.id = spm.sale_id
+                                 LEFT JOIN payment_methods pm ON pm.id = spm.payment_method_id
                         WHERE s.company_id = :company_id
                           AND s.warehouse_id = :warehouse_id
-                          AND s.status IN ('PAID', 'DELIVERED', 'CONFIRMED')
+                          AND s.status IN ('PAID', 'DELIVERED', 'CONFIRMED', 'CLOSED')
+                          AND COALESCE(UPPER(pm.code), '') <> 'CREDIT'
+                          AND s.date >= DATE '2000-01-01' AND s.date < CURRENT_DATE + 1
                         GROUP BY DATE_TRUNC('month', s.date)
                         ORDER BY month;
                         """)
@@ -42,6 +45,7 @@ def compute_cashflow(company_id, warehouse_id):
                                   WHERE p.company_id = :company_id
                                     AND p.warehouse_id = :warehouse_id
                                     AND p.approved = true
+                                    AND p.date >= DATE '2000-01-01' AND p.date < CURRENT_DATE + 1
                                   GROUP BY DATE_TRUNC('month', p.date)
 
                                   UNION ALL
@@ -51,9 +55,12 @@ def compute_cashflow(company_id, warehouse_id):
                                          SUM(el.amount)                    AS total
                                   FROM expenses e
                                            JOIN expense_lines el ON e.id = el.expense_id
+                                           LEFT JOIN expense_items ei ON ei.id = el.item_id
                                   WHERE e.company_id = :company_id
                                     AND e.store_id = :warehouse_id
                                     AND e.approved = true
+                                    AND COALESCE(UPPER(ei.code), '') <> 'DISCOUNT'
+                                    AND e.date >= DATE '2000-01-01' AND e.date < CURRENT_DATE + 1
                                   GROUP BY DATE_TRUNC('month', e.date)) t
                          GROUP BY DATE_TRUNC('month', month)
                          ORDER BY month;
@@ -83,42 +90,33 @@ def compute_cashflow(company_id, warehouse_id):
     df["cash_balance"] = df["net_cashflow"].cumsum()
 
     # --------------------------------------------------------------------
-    # FORECAST (skip if < 2 data points)
+    # HEALTH & RISK SCORING (actual months)
     # --------------------------------------------------------------------
-    if df.shape[0] >= 2:
-        prophet_df = df[["month", "net_cashflow"]].rename(columns={"month": "ds", "net_cashflow": "y"})
-
-        model = Prophet()
-        model.fit(prophet_df)
-
-        future = model.make_future_dataframe(periods=3, freq="MS")
-        forecast = model.predict(future)
-
-        future_df = (
-            forecast.tail(3)[["ds", "yhat"]]
-            .rename(columns={"ds": "month", "yhat": "forecasted_next_balance"})
-        )
-
-        # Merge forecast
-        df = df.merge(future_df, on="month", how="outer")
-    else:
-        # Not enough data → create empty forecast column
-        df["forecasted_next_balance"] = None
+    df["cash_health_score"] = np.clip(100 - (df["outflows"] / (df["inflows"] + 1)) * 100, 0, 100)
+    df["risk_level"] = pd.cut(df["cash_health_score"], bins=[-1, 40, 70, 100],
+                              labels=["CRITICAL", "MODERATE", "HEALTHY"]).astype(str)
+    df["forecasted_next_balance"] = np.nan
 
     # --------------------------------------------------------------------
-    # HEALTH & RISK SCORING
+    # FORECAST: the next 3 months' net cash flow, trained on complete months, carried on from the last balance.
+    # Forecast rows have no inflows/outflows of their own; their balance is the projected balance.
     # --------------------------------------------------------------------
-    df["cash_health_score"] = np.clip(
-        100 - (df["outflows"] / (df["inflows"] + 1)) * 100,
-        0,
-        100
-    )
-
-    df["risk_level"] = pd.cut(
-        df["cash_health_score"],
-        bins=[-1, 40, 70, 100],
-        labels=["CRITICAL", "MODERATE", "HEALTHY"]
-    )
+    this_month = pd.Timestamp.today().normalize().replace(day=1)
+    complete = df[df["month"] < this_month]
+    if complete.shape[0] >= 3:
+        model = Prophet(yearly_seasonality=False, weekly_seasonality=False, daily_seasonality=False)
+        model.fit(complete[["month", "net_cashflow"]].rename(columns={"month": "ds", "net_cashflow": "y"}))
+        last_month = df["month"].max()
+        months = pd.date_range(last_month + pd.offsets.MonthBegin(1), periods=3, freq="MS")
+        predicted = model.predict(pd.DataFrame({"ds": months}))["yhat"].tolist()
+        balance = float(df["cash_balance"].iloc[-1])
+        future_rows = []
+        for m, net in zip(months, predicted):
+            balance += float(net)
+            future_rows.append({"month": m, "inflows": 0.0, "outflows": 0.0, "net_cashflow": float(net),
+                                "cash_balance": balance, "cash_health_score": 0.0, "risk_level": "FORECAST",
+                                "forecasted_next_balance": balance})
+        df = pd.concat([df, pd.DataFrame(future_rows)], ignore_index=True)
 
     # --------------------------------------------------------------------
     # FORMAT OUTPUT
@@ -138,7 +136,7 @@ def compute_cashflow(company_id, warehouse_id):
             "net_cashflow": float(r["net_cashflow"]),
             "cash_balance": float(r["cash_balance"]),
             "cash_health_score": float(round(r["cash_health_score"], 2)),
-            "risk_level": str(r["risk_level"]),
+            "risk_level": str(r["risk_level"]) if str(r["risk_level"]) not in ("nan", "None") else "UNKNOWN",
             "forecasted_next_balance":
                 float(r["forecasted_next_balance"])
                 if not pd.isna(r.get("forecasted_next_balance"))

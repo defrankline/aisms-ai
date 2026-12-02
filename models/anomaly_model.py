@@ -1,142 +1,85 @@
+import numpy as np
 import pandas as pd
-from sklearn.ensemble import IsolationForest
 from sqlalchemy import text
 
 from db.connection import engine
 
-
-# ----------------------------------------------------------
-# HUMAN-READABLE REASON BUILDER
-# ----------------------------------------------------------
-def build_reason(row, mu, sigma):
-    amount = row["total_amount"]
-    sale_date = row["sale_date"]
-
-    reasons = []
-
-    # Z-score issues
-    if row["is_z_anomaly"]:
-        reasons.append(
-            f"Z-score anomaly on {sale_date}: {amount:,.0f} vs mean {mu:,.0f} (σ={sigma:,.0f})."
-        )
-
-    # Isolation forest issues
-    if row["is_iso_anomaly"]:
-        reasons.append(
-            f"Isolation Forest flagged this sale as unusual (iso_score={row['iso_score']:.3f})."
-        )
-
-    # Severity
-    if row["severity"] > 5:
-        reasons.append("Severity extremely high based on combined metrics.")
-    elif row["severity"] > 3:
-        reasons.append("Severity moderately high.")
-
-    if not reasons:
-        return "Marked as anomaly, but no specific reason computed."
-
-    return " ".join(reasons)
+# Sales checked each night, and the history each store's "usual sale" is measured on.
+CHECK_DAYS = 90
+BASELINE_DAYS = 180
+# Robust z on log(amount): how many typical deviations above this store's usual sale.
+BIG_WARN, BIG_ALERT = 3.5, 5.0
+# Discount as a share of the sale before discount.
+DISCOUNT_WARN, DISCOUNT_ALERT = 0.30, 0.50
 
 
-# ----------------------------------------------------------
-# MAIN ANOMALY DETECTION FUNCTION
-# ----------------------------------------------------------
 def detect_sales_anomalies(company_id: int, warehouse_id: int):
     """
-    Detect anomalies per sale.
-    Each row contains:
-      sale_id, reference_number, sale_date, warehouse_name,
-      total_amount, policy_code, score, level, reason
+    Two checks a shop owner can act on, per completed sale in the last 90 days:
+      BIG_SALE      - far bigger than this store's usual sale (median and MAD of log amounts over 180 days,
+                      so a few big wholesale sales do not move the yardstick)
+      BIG_DISCOUNT  - discount of 30% or more of the sale
+    Returns one row per sale and check that fires.
     """
-
     query = text("""
-                 SELECT s.id                             AS sale_id,
+                 SELECT s.id                                                   AS sale_id,
                         s.reference_number,
-                        DATE(s.date)                     AS sale_date,
-                        w.name                           AS warehouse_name,
-                        SUM(sl.quantity * sl.unit_price) AS total_amount
+                        DATE(s.date)                                           AS sale_date,
+                        w.name                                                 AS warehouse_name,
+                        COALESCE(SUM(sl.quantity * sl.unit_price), 0)         AS gross,
+                        COALESCE(MAX(s.discount), 0)                           AS discount
                  FROM sales s
                           JOIN sale_lines sl ON s.id = sl.sale_id
                           JOIN warehouses w ON w.id = s.warehouse_id
                  WHERE s.company_id = :company_id
                    AND s.warehouse_id = :warehouse_id
-                   AND s.status IN ('PAID', 'DELIVERED', 'CONFIRMED')
+                   AND s.status IN ('PAID', 'DELIVERED', 'CONFIRMED', 'CLOSED')
+                   AND s.date >= CURRENT_DATE - CAST(:baseline_days AS int)
                  GROUP BY s.id, s.reference_number, s.date, w.name
-                 ORDER BY s.date
                  """)
-
-    df = pd.read_sql(
-        query,
-        engine,
-        params={"company_id": company_id, "warehouse_id": warehouse_id}
-    )
-
+    df = pd.read_sql(query, engine, params={"company_id": company_id, "warehouse_id": warehouse_id,
+                                            "baseline_days": BASELINE_DAYS})
     if df.empty:
         return []
 
-    df["total_amount"] = df["total_amount"].astype(float)
+    df["gross"] = df["gross"].astype(float)
+    df["discount"] = df["discount"].astype(float)
+    df["net"] = (df["gross"] - df["discount"]).clip(lower=0)
+    df["sale_date"] = pd.to_datetime(df["sale_date"]).dt.date
 
-    # ------------------------------------------------------
-    # Z-SCORE
-    # ------------------------------------------------------
-    mu = df["total_amount"].mean()
-    sigma = df["total_amount"].std(ddof=0)
+    positive = df[df["net"] > 0]
+    if len(positive) < 30:
+        return []  # too few sales to know what is usual
+    logs = np.log(positive["net"])
+    median = float(np.median(logs))
+    mad = float(np.median(np.abs(logs - median))) * 1.4826
+    usual = float(np.exp(median))
 
-    df["z_score"] = 0 if sigma == 0 else (df["total_amount"] - mu) / sigma
-    df["is_z_anomaly"] = df["z_score"].abs() > 3.0  # threshold
+    since = (pd.Timestamp.today().normalize() - pd.Timedelta(days=CHECK_DAYS)).date()
+    recent = df[df["sale_date"] >= since]
 
-    # ------------------------------------------------------
-    # Isolation Forest
-    # ------------------------------------------------------
-    if len(df) > 10:
-        iso = IsolationForest(contamination=0.05, random_state=42)
-        df["iso_label"] = iso.fit_predict(df[["total_amount"]])
-        df["iso_score"] = iso.decision_function(df[["total_amount"]])
-        df["is_iso_anomaly"] = df["iso_label"] == -1
-    else:
-        df["iso_score"] = 0.5  # neutral score
-        df["is_iso_anomaly"] = False
-
-    # ------------------------------------------------------
-    # Combined detection
-    # ------------------------------------------------------
-    df["is_anomaly"] = df["is_z_anomaly"] | df["is_iso_anomaly"]
-
-    # severity = |z| + (1 - iso_score)
-    df["severity"] = df["z_score"].abs() + (1 - df["iso_score"])
-
-    # Level mapping
-    def level_of(row):
-        if not row["is_anomaly"]:
-            return "INFO"
-        if row["severity"] > 4:
-            return "ALERT"
-        return "WARN"
-
-    df["level"] = df.apply(level_of, axis=1)
-
-    # ------------------------------------------------------
-    # Build results
-    # ------------------------------------------------------
     results = []
-    for _, row in df.iterrows():
-        if not row["is_anomaly"]:
-            continue
-
-        reason = build_reason(row, mu, sigma)
-
-        results.append({
+    for _, row in recent.iterrows():
+        base = {
             "company_id": company_id,
             "warehouse_id": warehouse_id,
             "sale_id": int(row["sale_id"]),
             "reference_number": row["reference_number"],
             "sale_date": row["sale_date"],
             "warehouse_name": row["warehouse_name"],
-            "total_amount": float(row["total_amount"]),
-            "policy_code": "Z+ISO",  # consistent naming
-            "score": float(round(row["severity"], 4)),
-            "level": row["level"],
-            "reason": reason
-        })
-
+            "total_amount": float(row["net"]),
+        }
+        if mad > 0 and row["net"] > 0:
+            z = (np.log(row["net"]) - median) / mad
+            if z >= BIG_WARN:
+                times = row["net"] / usual
+                results.append({**base, "policy_code": "BIG_SALE", "score": round(float(z), 4),
+                                "level": "ALERT" if z >= BIG_ALERT else "WARN",
+                                "reason": f"About {times:,.0f} times a usual sale here ({row['net']:,.0f} against a usual {usual:,.0f})."})
+        if row["gross"] > 0:
+            share = row["discount"] / row["gross"]
+            if share >= DISCOUNT_WARN:
+                results.append({**base, "policy_code": "BIG_DISCOUNT", "score": round(float(share * 10), 4),
+                                "level": "ALERT" if share >= DISCOUNT_ALERT else "WARN",
+                                "reason": f"Discount of {share:.0%}: {row['discount']:,.0f} off {row['gross']:,.0f}."})
     return results
