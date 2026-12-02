@@ -675,6 +675,8 @@ def salespersons_score():
                 "growth_rate": stmt.excluded.growth_rate,
                 "performance_trend": stmt.excluded.performance_trend,
                 "performance_score": stmt.excluded.performance_score,
+                "period_start": stmt.excluded.period_start,
+                "period_end": stmt.excluded.period_end,
                 "generated_at": datetime.utcnow()
             }
         )

@@ -165,6 +165,8 @@ class SalesPerformanceScore(Base):
     growth_rate = Column(Numeric(6, 2), nullable=False)
     performance_trend = Column(String(20), nullable=False)
     performance_score = Column(Numeric(6, 2), nullable=False)
+    period_start = Column(Date, nullable=False)
+    period_end = Column(Date, nullable=False)
     model_version = Column(String(50), default="v1.0")
     generated_at = Column(TIMESTAMP, default=datetime.utcnow)
     __table_args__ = (

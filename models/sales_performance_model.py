@@ -111,6 +111,8 @@ def score_salespersons(company_id: int, warehouse_id: int | None, start_date: st
             "growth_rate": to_float(r["growth_rate"]),
             "performance_trend": str(r["performance_trend"]),
             "performance_score": to_float(r["performance_score"]),
+            "period_start": start_date,
+            "period_end": end_date,
             "model_version": MODEL_VERSION,
         })
     return results

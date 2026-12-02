@@ -57,7 +57,8 @@ def train_and_predict(company_id: int, warehouse_id: int, days_ahead: int = DEFA
                           JOIN sale_lines sl ON s.id = sl.sale_id
                  WHERE s.company_id = :company_id
                    AND s.warehouse_id = :warehouse_id
-                   AND s.status IN ('PAID', 'DELIVERED', 'CONFIRMED', 'CLOSED') {product_filter}
+                   AND s.status IN ('PAID', 'DELIVERED', 'CONFIRMED', 'CLOSED')
+                   AND s.date >= DATE '2000-01-01' AND s.date < CURRENT_DATE + 1 {product_filter}
                  GROUP BY sl.product_id, DATE (s.date)
                  ORDER BY sl.product_id, ds \
                  """
