@@ -20,7 +20,8 @@ def compute_receipt_cost_alerts(company_id: int, warehouse_id: int, lookback_day
                                  AND company_id = :c
                                  AND warehouse_id = :w
                                  AND movement_type_id = 1
-                                 AND unit_cost IS NOT NULL
+                                 AND COALESCE(rejected, false) = false
+                                 AND unit_cost > 0
                                  AND date_received >= NOW() - (:lb || ' days')::interval)
              SELECT product_id,
                     AVG(CASE WHEN ds >= CURRENT_DATE - (:sw || ' days')::interval THEN unit_cost END) AS avg_cost_short,
@@ -38,10 +39,13 @@ def compute_receipt_cost_alerts(company_id: int, warehouse_id: int, lookback_day
 
     rows = []
     for _, r in df.iterrows():
-        short = float(r["avg_cost_short"]) if r["avg_cost_short"] is not None else 0.0
-        long = float(r["avg_cost_long"]) if r["avg_cost_long"] is not None else 0.0
-        mean = float(r["mean_cost"]) if r["mean_cost"] is not None else 0.0
-        std = float(r["std_cost"]) if r["std_cost"] is not None else 0.0
+        # No receipt in the short window means nothing to compare (it used to be saved as a -100% or NaN change).
+        if pd.isna(r["avg_cost_short"]) or pd.isna(r["avg_cost_long"]) or float(r["avg_cost_long"]) <= 0:
+            continue
+        short = float(r["avg_cost_short"])
+        long = float(r["avg_cost_long"])
+        mean = 0.0 if pd.isna(r["mean_cost"]) else float(r["mean_cost"])
+        std = 0.0 if pd.isna(r["std_cost"]) else float(r["std_cost"])
 
         pct = 0.0
         if long > 0:
